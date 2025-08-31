@@ -4,13 +4,13 @@ from pyspark.sql import SparkSession
 from configs import kafka_config
 import os
 
-from setup_topics import topic_sensors
+from setup_topics import topic_sensors, topic_alerts
 
 # Ensure proper Spark submit arguments with compatible Kafka dependencies
 os.environ['PYSPARK_SUBMIT_ARGS'] = '--packages org.apache.spark:spark-streaming-kafka-0-10_2.13:4.0.0,org.apache.spark:spark-sql-kafka-0-10_2.13:4.0.0 pyspark-shell'
 
 spark = (SparkSession.builder
-         .appName("KafkaStreaming")
+         .appName("KafkaStreamingWithAlerts")
          .master("local[*]")
          .getOrCreate())
 
@@ -24,13 +24,11 @@ try:
         .option("kafka.sasl.jaas.config", kafka_config['spark_kafka_config']) \
         .option("subscribe", topic_sensors) \
         .option("startingOffsets", "earliest") \
-        .option("maxOffsetsPerTrigger", "1000") \
+        .option("maxOffsetsPerTrigger", "10000") \
         .load()
 except Exception as e:
     print(f"Error initializing Kafka Stream: {e}")
     raise
-
-
 
 # Define schema for incoming JSON data
 json_schema = StructType([
@@ -55,14 +53,61 @@ sensors_df_grouped = sensors_df_with_watermark.groupby(
         window("timestamp", "1 minutes", "30 seconds")
     ).avg("temperature", "humidity")
 
+# Load alert conditions from CSV
+alerts_conditions_schema = StructType([
+    StructField("id", IntegerType(), False),
+    StructField("humidity_min", FloatType(), True),
+    StructField("humidity_max", FloatType(), True),
+    StructField("temperature_min", FloatType(), True),
+    StructField("temperature_max", FloatType(), True),
+    StructField("code", IntegerType(), False),
+    StructField("message", StringType(), False),
+])
 
-# Display the clean data on the console in streaming mode
-displaying_query = sensors_df_grouped.writeStream \
+alerts_conditions_df = spark.read \
+    .format("csv") \
+    .schema(alerts_conditions_schema) \
+    .option("header", "true") \
+    .load("alerts_conditions.csv")
+
+
+# Cross join with grouped data
+alerts_stream = sensors_df_grouped.crossJoin(alerts_conditions_df) \
+    .filter(
+        ((col("humidity_min") == -999) | (col("avg(humidity)") >= col("humidity_min"))) &
+        ((col("humidity_max") == -999) | (col("avg(humidity)") <= col("humidity_max"))) &
+        ((col("temperature_min") == -999) | (col("avg(temperature)") >= col("temperature_min"))) &
+        ((col("temperature_max") == -999) | (col("avg(temperature)") <= col("temperature_max")))
+    ) \
+    .select(
+        struct(
+            col("window.start").alias("start"),
+            col("window.end").alias("end")
+        ).alias("window"),
+        col("avg(temperature)").alias("t_avg"),
+        col("avg(humidity)").alias("h_avg"),
+        col("code"),
+        col("message"),
+        current_timestamp().alias("timestamp")
+    )
+
+# Write alerts to kafak topic
+alerts_to_kafka = alerts_stream.selectExpr(
+    "CAST(code AS STRING) AS key",
+    "to_json(struct(*)) AS value"
+).writeStream \
     .trigger(processingTime="30 seconds") \
-    .outputMode("complete") \
-    .format("console") \
-    .option("checkpointLocation", "/tmp/checkpoints-5") \
+    .outputMode("append") \
+    .format("kafka") \
     .option("truncate", False) \
+    .option("maxOffsetsPerTrigger", None) \
+    .option("kafka.bootstrap.servers", kafka_config['bootstrap_servers'][0]) \
+    .option("kafka.security.protocol", "SASL_PLAINTEXT") \
+    .option("kafka.sasl.mechanism", "PLAIN") \
+    .option("kafka.sasl.jaas.config", kafka_config['spark_kafka_config']) \
+    .option("topic", topic_alerts) \
+    .option("checkpointLocation", "/tmp/checkpoints-8") \
     .start()
 
-displaying_query.awaitTermination()
+alerts_to_kafka.processAllAvailable()
+alerts_to_kafka.awaitTermination()
